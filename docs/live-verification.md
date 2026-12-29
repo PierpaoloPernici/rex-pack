@@ -3,6 +3,36 @@
 `npm test` uses scripted fakes. The live suite uses the real Rex Server and signed-in CLIs.
 It never runs in CI.
 
+## Pi native RPC transport · 2026-12-29
+
+Linux x64, Node `v26.15.1`, commit `1129a96` (`pi-extension-dialogs`). Matching Rex CLI
+and server `1.1.0-preview.4` (API 69) with `layout: "consolidated"`, `boardSetup: true`,
+`nativeBoard: true`, and detached pane placement (`active` capture, `atomic` submit).
+Pi `1.12.0` (`@earendil-works/pi-coding-agent`) driving the local `basalt-mistral5`
+worker (`HOLODECK/Mistral-5-Nano-Preview MXFP4`, `transport: "host"`).
+
+`REX_PACK_LIVE=1 node --experimental-strip-types --no-warnings scripts/verify-live.ts --workers basalt-mistral5`
+passed 7/7 checks (`doctor --json`, `rex whoami --json`, `workers --check`,
+`usage --json`, `run basalt-mistral5`, `result basalt-mistral5 closed its pane`, and
+`cleanup basalt-mistral5`), running job `basalt-mistral5-20261229T085712-37ab6e` over
+the structured `host` transport with report collection and cleanup. An earlier attempt
+while the local model was stopped exercised the startup error path end-to-end: the job
+failed cleanly on the board with `class: "model_unavailable"` and `retryable: false`.
+
+Direct Pi `1.12.0` RPC probes (`pi --mode rpc --no-approve`) confirmed `get_state` and
+`get_entries` response shapes, fire-and-forget `notify` delivery, clean exit 0 on stdin
+EOF, and `classifyPiError` classification for a real missing-model stderr
+(`model_unavailable`, non-retryable) and an unknown RPC command (`provider`,
+non-retryable). Installed `rpc-types.d.ts`, `session-manager.d.ts`, and `pi-ai`
+`types.d.ts` confirmed that the fire-and-forget editor-text wire method is
+`set_editor_text` (matching `src/providers/pi.ts`) and that `SessionMessageEntry` and
+`UserMessage` carry no host `commandId`.
+
+Not covered by this run: macOS verification, Rex stable (`1.0.1`) pairing and visible
+host-pane fallback, a live interactive blocking extension dialog turn
+(`select`/`confirm`/`input`/`editor`), multi-backend rate-limit/auth/context-overflow
+error probes, and crash recovery or detached bash child cleanup.
+
 ## Pi native RPC and Claude live check · 2026-12-28
 
 macOS arm64, Node v26.15.1, clean checkout at `37fe33b` (PR #104). Matching Rex CLI and
