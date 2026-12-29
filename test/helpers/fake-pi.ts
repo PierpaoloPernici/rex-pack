@@ -261,6 +261,39 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       if (scenario === "silent") break;
+      if (scenario === "dialog-expired-then-live") {
+        reply(id, "prompt", { disposition: "started" });
+        send({ type: "agent_start" });
+        dialogPending = "ui-live";
+        send({ type: "extension_ui_request", id: "ui-expired", method: "input", title: "Expired", timeout: 150 });
+        setTimeout(() => {
+          send({ type: "extension_ui_request", id: "ui-live", method: "input", title: "Live" });
+        }, 200);
+        break;
+      }
+      if (scenario === "dialog-reused-id") {
+        reply(id, "prompt", { disposition: "started" });
+        send({ type: "agent_start" });
+        dialogPending = "ui-reused";
+        send({ type: "extension_ui_request", id: "ui-reused", method: "input", title: "Expired", timeout: 150 });
+        setTimeout(() => {
+          send({ type: "extension_ui_request", id: "ui-reused", method: "input", title: "Live" });
+        }, 200);
+        break;
+      }
+      if (scenario === "dialog-expired-pre-ack") {
+        // No prompt acknowledgement: a timed pre-ack dialog expires, then the watchdog must resume and time out.
+        dialogPending = "ui-pre-expired";
+        send({ type: "agent_start" });
+        send({
+          type: "extension_ui_request",
+          id: "ui-pre-expired",
+          method: "input",
+          title: "Expired before ack",
+          timeout: 150,
+        });
+        break;
+      }
       if (scenario === "dialog-pre-ack-watchdog-resume") {
         dialogPromptId = id;
         preAckStep = 1;
@@ -491,6 +524,23 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       break;
     case "extension_ui_response": {
+      if (scenario === "dialog-expired-pre-ack") process.exit(64);
+      if (scenario === "dialog-expired-then-live") {
+        if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-live", value: "live" }))
+          process.exit(64);
+        dialogPending = undefined;
+        if (report) writeFileSync(report, "Pi dialog response ok\n");
+        send({ type: "agent_settled", aborted: false });
+        break;
+      }
+      if (scenario === "dialog-reused-id") {
+        if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-reused", value: "live" }))
+          process.exit(64);
+        dialogPending = undefined;
+        if (report) writeFileSync(report, "Pi dialog response ok\n");
+        send({ type: "agent_settled", aborted: false });
+        break;
+      }
       if (scenario === "dialog-pre-ack-watchdog-resume") {
         if (preAckStep === 1) {
           if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-pre-1", value: "one" }))

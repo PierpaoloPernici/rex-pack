@@ -17,7 +17,7 @@ import {
 import { classifyPiError, PiCommandError, ProviderFailure } from "./errors.ts";
 import { JsonlProcess } from "./jsonl-process.ts";
 import { RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
-import { piDialogCancelNotice, piDialogResponse, resolvePiDialogRequest } from "./pi-dialogs.ts";
+import { PiDialogSet, piDialogCancelNotice, piDialogResponse, resolvePiDialogRequest } from "./pi-dialogs.ts";
 import { checked, childEnv } from "./shared.ts";
 import { namedToolMeta, summarizeSafeCommand } from "./tool-summary.ts";
 
@@ -82,8 +82,7 @@ export class PiSession implements ProviderSession {
   private active: Turn | undefined;
   private nextId = 0;
   private readonly pending = new Map<string, PendingCall>();
-  private readonly dialogs = new Map<string, PiDialog>();
-  private preAckDialogs = 0;
+  private readonly dialogs = new PiDialogSet<PiDialog>();
 
   constructor(spec: HostSpec, hooks: SessionHooks, timings: PiTimings = {}) {
     this.spec = spec;
@@ -332,7 +331,7 @@ export class PiSession implements ProviderSession {
   }
   private resumePrompt(turn: Turn | null): void {
     const call = turn?.prompt;
-    if (this.preAckDialogs > 0 || turn?.acked || !call || call.timer || this.pending.get(call.id) !== call) return;
+    if (this.dialogs.hasPreAck() || turn?.acked || !call || call.timer || this.pending.get(call.id) !== call) return;
     this.armTimeout(call);
   }
   private record(value: unknown): void {
@@ -381,13 +380,11 @@ export class PiSession implements ProviderSession {
       else this.hooks.emit({ type: "notice", text: `Ignored a duplicate Pi extension dialog (${resolved.method})` });
       return;
     }
-    const { id: nativeId, draft } = resolved;
+    const { id: nativeId, draft, timeout } = resolved;
     const dialog: PiDialog = { id: nativeId, draft, controller: new AbortController(), responded: false, turn };
-    this.dialogs.set(nativeId, dialog);
-    if (turn && draft.nativeTurnId === null) {
-      this.preAckDialogs++;
-      this.suspendPrompt(turn);
-    }
+    const preAck = turn !== null && draft.nativeTurnId === null;
+    if (preAck) this.suspendPrompt(turn);
+    this.dialogs.add(dialog, preAck, timeout, (expired) => this.expireDialog(expired));
     const withdraw = () => this.hooks.emit({ type: "request.withdrawn", nativeId });
     dialog.controller.signal.addEventListener("abort", withdraw, { once: true });
     void this.askDialog(dialog, withdraw);
@@ -407,20 +404,21 @@ export class PiSession implements ProviderSession {
       this.respondDialog(dialog, piDialogResponse(dialog.draft, decision));
     } finally {
       dialog.controller.signal.removeEventListener("abort", withdraw);
-      if (dialog.responded && this.dialogs.get(dialog.id) === dialog) this.dialogs.delete(dialog.id);
+      if (dialog.responded) this.dialogs.take(dialog);
     }
   }
-  private respondDialog(dialog: PiDialog, response: ReturnType<typeof piDialogResponse>): void {
+  private respondDialog(dialog: PiDialog, response?: ReturnType<typeof piDialogResponse>): void {
     if (dialog.responded) return;
     dialog.responded = true;
-    if (this.proc?.usable) this.proc.send(response);
-    if (this.dialogs.get(dialog.id) === dialog) {
-      this.dialogs.delete(dialog.id);
-      if (dialog.turn && dialog.draft.nativeTurnId === null) {
-        this.preAckDialogs--;
-        this.resumePrompt(dialog.turn);
-      }
-    }
+    this.dialogs.clearTimer(dialog);
+    if (response && this.proc?.usable) this.proc.send(response);
+    if (this.dialogs.take(dialog) && dialog.turn && dialog.draft.nativeTurnId === null) this.resumePrompt(dialog.turn);
+  }
+  /** PROTOCOL: Pi's own timer already settled the dialog, so withdraw it without sending a late reply. */
+  private expireDialog(dialog: PiDialog): void {
+    if (this.dialogs.get(dialog.id) !== dialog) return;
+    this.respondDialog(dialog);
+    dialog.controller.abort();
   }
   private abortDialogs(turn?: Turn): void {
     for (const dialog of [...this.dialogs.values()]) {
