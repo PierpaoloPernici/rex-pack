@@ -19,7 +19,7 @@ interface RequestHost {
   readonly log: EventLog;
   readonly stopping: boolean;
   readonly exited: boolean;
-  readonly active: { turn: number; nativeId?: string } | null;
+  readonly active: { turn: number; nativeId?: string; interruptPending: boolean } | null;
   show(event: proto.LogEvent): void;
   notice(text: string): void;
   refresh(): void;
@@ -66,9 +66,26 @@ export class Requests {
   }
 
   /** Settle every pending request matching `which` (all when omitted). */
-  cancel(by: Source, which: (e: { turn: number | null; nativeId: string }) => boolean = () => true, withdrawn = false) {
+  cancel(
+    by: Source,
+    which: (e: {
+      turn: number | null;
+      nativeId: string;
+      nativeTurnId: string | null;
+      blocking: boolean;
+    }) => boolean = () => true,
+    withdrawn = false,
+  ) {
     for (const entry of this.pending) {
-      if (which({ turn: entry.turn, nativeId: entry.draft.nativeId })) this.settle(entry, CANCEL, by, withdrawn);
+      if (
+        which({
+          turn: entry.turn,
+          nativeId: entry.draft.nativeId,
+          nativeTurnId: entry.draft.nativeTurnId,
+          blocking: entry.draft.blocking,
+        })
+      )
+        this.settle(entry, CANCEL, by, withdrawn);
     }
   }
 
@@ -85,7 +102,20 @@ export class Requests {
     const { host } = this;
     const turn = host.active;
     const foreign = turn?.nativeId && draft.nativeTurnId !== null && draft.nativeTurnId !== turn.nativeId;
-    if (host.stopping || host.exited || withdrawn.aborted || (!turn && draft.nativeTurnId !== null) || foreign) {
+    const interruptedPreAck =
+      turn !== null &&
+      turn.nativeId === undefined &&
+      turn.interruptPending &&
+      draft.nativeTurnId === null &&
+      draft.blocking;
+    if (
+      host.stopping ||
+      host.exited ||
+      withdrawn.aborted ||
+      (!turn && draft.nativeTurnId !== null) ||
+      foreign ||
+      interruptedPreAck
+    ) {
       return Promise.resolve(CANCEL);
     }
     return new Promise((resolve) => {

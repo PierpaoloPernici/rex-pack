@@ -1367,6 +1367,48 @@ test("PTY: advertised persist scopes accept s/a in the pane and reject them when
   );
 });
 
+test("host: interrupt cancels pre-ack questions before turn start", async (t) => {
+  const question = (nativeId: string, id: string) => ({
+    nativeId,
+    method: "item/tool/requestUserInput",
+    kind: "question" as const,
+    blocking: true,
+    title: "Settings",
+    questions: [{ id, text: "Pick one?", secret: false }],
+  });
+  const f = hostJob(t, {
+    confirmTurn: "immediate",
+    turns: [
+      {
+        preAck: [question("pre-ack-1", "q1"), question("pre-ack-2", "q2")],
+        ending: "hold",
+      },
+    ],
+  });
+  assert.equal((await f.launch()).ok, true, f.screen());
+  await f.send();
+  const opened = await until(() => ofType(f.events(), "request.opened")[0]);
+  assert.equal(opened.request.nativeTurnId, null);
+  assert.equal(opened.request.blocking, true);
+
+  const token = readFileSync(join(f.hostDir, "token"), "utf8").trim();
+  await rawRpc(join(f.hostDir, "host.sock"), token, { op: "interrupt" });
+  const resolved = await until(() =>
+    ofType(f.events(), "request.resolved").find((event) => event.id === opened.request.id),
+  );
+  assert.deepEqual([resolved.outcome, resolved.by], ["cancel", "stop"]);
+  const started = await until(() => ofType(f.events(), "turn.started")[0]);
+  const ended = await until(() => ofType(f.events(), "turn.ended")[0]);
+  assert.ok(started.seq > resolved.seq);
+  assert.equal(ended.status, "interrupted");
+  assert.equal(ofType(f.events(), "request.opened").length, 1);
+  assert.ok(alive(f.pane().child), "the host must stay alive after a pre-ack interrupt");
+  assert.deepEqual(await rawRpc(join(f.hostDir, "host.sock"), token, { op: "hello" }), {
+    ok: true,
+    value: { ready: true },
+  });
+});
+
 test("PTY: Ctrl-C interrupts the running turn and the pane takes the next one", async (t) => {
   if (!HAS_PTY) return t.skip("Python 3 PTY unavailable");
   const f = hostJob(
