@@ -162,6 +162,8 @@ export class PiSession implements ProviderSession {
   async interrupt(): Promise<void> {
     const turn = this.active;
     if (!this.proc?.usable || !turn) return;
+    turn.interrupting = true;
+    this.abortDialogs(turn);
     // SAFETY: abort continues queued messages, so clear_queue must succeed for this still-active turn first.
     try {
       await this.call("clear_queue", {}, this.timings.clearQueueMs);
@@ -171,8 +173,6 @@ export class PiSession implements ProviderSession {
       throw new ProviderFailure(classifyPiError(error));
     }
     if (this.active !== turn || !this.proc?.usable) return;
-    turn.interrupting = true;
-    this.abortDialogs(turn);
     try {
       await this.call("abort", {}, this.timings.abortMs);
     } catch (error) {
