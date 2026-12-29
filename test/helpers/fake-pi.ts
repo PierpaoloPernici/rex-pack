@@ -213,6 +213,10 @@ let blocking = false;
 let sawClearQueue = false;
 let dialogPending: string | undefined;
 let dialogPromptId: string | undefined;
+let turnCount = 0;
+let preAckStep = 0;
+let pendingAbortId: string | undefined;
+let sawDuringInterruptCancel = false;
 const dialogScript = dialogScenarios[scenario];
 
 for await (const line of createInterface({ input: process.stdin })) {
@@ -257,6 +261,35 @@ for await (const line of createInterface({ input: process.stdin })) {
         break;
       }
       if (scenario === "silent") break;
+      if (scenario === "dialog-pre-ack-watchdog-resume") {
+        dialogPromptId = id;
+        preAckStep = 1;
+        dialogPending = "ui-pre-1";
+        send({ type: "agent_start" });
+        send({ type: "extension_ui_request", id: "ui-pre-1", method: "input", title: "First" });
+        break;
+      }
+      if (scenario === "dialog-late-abort") {
+        turnCount++;
+        if (turnCount === 1) {
+          reply(id, "prompt", { disposition: "started" });
+          blocking = true;
+          send({ type: "agent_start" });
+        } else {
+          dialogPromptId = id;
+          dialogPending = "ui-turn-2";
+          send({ type: "agent_start" });
+          send({ type: "extension_ui_request", id: "ui-turn-2", method: "input", title: "Turn 2" });
+        }
+        break;
+      }
+      if (scenario === "dialog-interrupt-blocks-abort") {
+        reply(id, "prompt", { disposition: "started" });
+        send({ type: "agent_start" });
+        dialogPending = "ui-block-abort";
+        send({ type: "extension_ui_request", id: "ui-block-abort", method: "input", title: "Blocks abort" });
+        break;
+      }
       if (scenario === "descendant") {
         // A descendant keeps stdout open while the leader exits, leaving the prompt pending.
         // The timer must stay ref'd: an unref'd one lets the descendant exit immediately, so stdout
@@ -432,6 +465,25 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (scenario === "clear-queue-late") process.exit(68);
       // The provider must clear the queue before aborting; abort would keep consuming queued messages.
       if (!sawClearQueue) process.exit(66);
+      if (scenario === "dialog-late-abort") {
+        if (blocking) {
+          blocking = false;
+          send({ type: "agent_settled", aborted: true });
+        }
+        const abortId = command.id ?? "";
+        setTimeout(() => reply(abortId, "abort"), 120).unref();
+        break;
+      }
+      if (scenario === "dialog-interrupt-blocks-abort") {
+        pendingAbortId = command.id ?? "";
+        if (sawDuringInterruptCancel) {
+          reply(pendingAbortId, "abort");
+          send({ type: "agent_settled", aborted: true });
+          if (report) writeFileSync(report, "Pi dialog response ok\n");
+          pendingAbortId = undefined;
+        }
+        break;
+      }
       reply(command.id ?? "", "abort");
       if (blocking) {
         blocking = false;
@@ -439,6 +491,59 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       break;
     case "extension_ui_response": {
+      if (scenario === "dialog-pre-ack-watchdog-resume") {
+        if (preAckStep === 1) {
+          if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-pre-1", value: "one" }))
+            process.exit(64);
+          preAckStep = 2;
+          dialogPending = "ui-pre-2";
+          send({ type: "extension_ui_request", id: "ui-pre-2", method: "input", title: "Second" });
+        } else if (preAckStep === 2) {
+          if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-pre-2", value: "two" }))
+            process.exit(64);
+          preAckStep = 3;
+          dialogPending = undefined;
+        } else process.exit(64);
+        break;
+      }
+      if (scenario === "dialog-late-abort") {
+        if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-turn-2", value: "kept alive" }))
+          process.exit(64);
+        dialogPending = undefined;
+        if (report) writeFileSync(report, "Pi dialog response ok\n");
+        if (!dialogPromptId) process.exit(64);
+        reply(dialogPromptId, "prompt", { disposition: "started" });
+        dialogPromptId = undefined;
+        send({ type: "agent_settled", aborted: false });
+        break;
+      }
+      if (scenario === "dialog-interrupt-blocks-abort") {
+        if (dialogPending === "ui-block-abort") {
+          if (!isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-block-abort", cancelled: true }))
+            process.exit(64);
+          dialogPending = "ui-during-interrupt";
+          send({
+            type: "extension_ui_request",
+            id: "ui-during-interrupt",
+            method: "input",
+            title: "During interrupt",
+          });
+        } else if (dialogPending === "ui-during-interrupt") {
+          if (
+            !isDeepStrictEqual(command, { type: "extension_ui_response", id: "ui-during-interrupt", cancelled: true })
+          )
+            process.exit(64);
+          dialogPending = undefined;
+          sawDuringInterruptCancel = true;
+          if (pendingAbortId) {
+            reply(pendingAbortId, "abort");
+            send({ type: "agent_settled", aborted: true });
+            if (report) writeFileSync(report, "Pi dialog response ok\n");
+            pendingAbortId = undefined;
+          }
+        } else process.exit(64);
+        break;
+      }
       if (!dialogScript || !dialogPending || !dialogScript.expected) process.exit(64);
       const expected = { type: "extension_ui_response", id: dialogPending, ...dialogScript.expected };
       if (!isDeepStrictEqual(command, expected)) process.exit(64);

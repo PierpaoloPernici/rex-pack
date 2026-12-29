@@ -17,7 +17,7 @@ import {
 import { classifyPiError, PiCommandError, ProviderFailure } from "./errors.ts";
 import { JsonlProcess } from "./jsonl-process.ts";
 import { RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
-import { isPiDialogMethod, piDialogDraft, piDialogResponse } from "./pi-dialogs.ts";
+import { piDialogCancelNotice, piDialogResponse, resolvePiDialogRequest } from "./pi-dialogs.ts";
 import { checked, childEnv } from "./shared.ts";
 import { namedToolMeta, summarizeSafeCommand } from "./tool-summary.ts";
 
@@ -33,7 +33,6 @@ const promptAckSchema = z.looseObject({ disposition: z.enum(["started", "queued"
 const VERSION_LINE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const MAX_PROBE_BYTES = 64 * 1024;
 const LABEL = "Pi";
-const PI_FIRE_AND_FORGET_METHODS = new Set(["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"]);
 
 interface PiTimings {
   /** Pre-startup `--version` probe budget. */
@@ -49,7 +48,7 @@ interface PiTimings {
 }
 
 type Rec = { type?: unknown; [key: string]: unknown };
-type Turn = { nativeTurnId: string; acked: boolean; failure?: Failure; prompt?: PendingCall };
+type Turn = { nativeTurnId: string; acked: boolean; interrupting: boolean; failure?: Failure; prompt?: PendingCall };
 type PendingCall = {
   id: string;
   command: string;
@@ -138,7 +137,7 @@ export class PiSession implements ProviderSession {
         code: null,
         retryable: false,
       });
-    const turn: Turn = { nativeTurnId: commandId, acked: false };
+    const turn: Turn = { nativeTurnId: commandId, acked: false, interrupting: false };
     this.active = turn;
     try {
       const ack = checked(
@@ -151,8 +150,8 @@ export class PiSession implements ProviderSession {
       if (ack.disposition === "handled") this.handled();
       return { nativeTurnId: commandId, effective: {}, confirmed: true };
     } catch (error) {
-      this.abortDialogs();
-      this.active = undefined;
+      this.abortDialogs(turn);
+      if (this.active === turn) this.active = undefined;
       const failure = classifyPiError(error);
       // SAFETY: a timed-out or broken prompt leaves the stream out of sync, so retire the session.
       if (failure.class === "transport") this.proc?.closeAfterFault();
@@ -172,6 +171,8 @@ export class PiSession implements ProviderSession {
       throw new ProviderFailure(classifyPiError(error));
     }
     if (this.active !== turn || !this.proc?.usable) return;
+    turn.interrupting = true;
+    this.abortDialogs(turn);
     try {
       await this.call("abort", {}, this.timings.abortMs);
     } catch (error) {
@@ -179,7 +180,8 @@ export class PiSession implements ProviderSession {
       this.proc?.closeAfterFault();
       throw new ProviderFailure(classifyPiError(error));
     }
-    this.abortDialogs();
+    if (this.active !== turn) return;
+    this.abortDialogs(turn);
   }
 
   close(): Promise<void> {
@@ -366,25 +368,20 @@ export class PiSession implements ProviderSession {
     }
   }
   private uiRequest(rec: Rec): void {
-    const method = typeof rec.method === "string" && rec.method ? rec.method : "unknown";
-    const nativeId = typeof rec.id === "string" && rec.id ? rec.id : undefined;
-    if (nativeId && this.dialogs.has(nativeId)) {
-      // SAFETY: a second response for one id could cancel the live dialog, so only the notice is emitted.
-      this.hooks.emit({ type: "notice", text: `Ignored a duplicate Pi extension dialog (${method})` });
-      return;
-    }
-    if (PI_FIRE_AND_FORGET_METHODS.has(method)) return;
-    if (!isPiDialogMethod(method)) {
-      this.cancelDialog(nativeId, method);
-      return;
-    }
     const turn = this.active ?? null;
-    const nativeTurnId = turn?.acked ? turn.nativeTurnId : null;
-    const draft = nativeId ? piDialogDraft(rec, nativeTurnId) : undefined;
-    if (!nativeId || !draft) {
-      this.cancelDialog(nativeId, method);
+    const duplicate = typeof rec.id === "string" && this.dialogs.has(rec.id);
+    const resolved = resolvePiDialogRequest(rec, turn?.acked ? turn.nativeTurnId : null, {
+      duplicate,
+      interrupting: turn?.interrupting === true,
+    });
+    if (resolved.action === "ignore") return;
+    if (resolved.action === "duplicate" || resolved.action === "cancel") {
+      if (resolved.action === "cancel") this.cancelDialog(resolved.id, resolved.method);
+      // SAFETY: a second response for one id could cancel the live dialog, so only the notice is emitted.
+      else this.hooks.emit({ type: "notice", text: `Ignored a duplicate Pi extension dialog (${resolved.method})` });
       return;
     }
+    const { id: nativeId, draft } = resolved;
     const dialog: PiDialog = { id: nativeId, draft, controller: new AbortController(), responded: false, turn };
     this.dialogs.set(nativeId, dialog);
     if (turn && draft.nativeTurnId === null) {
@@ -397,7 +394,7 @@ export class PiSession implements ProviderSession {
   }
   private cancelDialog(id: string | undefined, method: string): void {
     if (id !== undefined && this.proc?.usable) this.proc.send({ type: "extension_ui_response", id, cancelled: true });
-    this.hooks.emit({ type: "notice", text: `Cancelled a Pi extension dialog (${method})` });
+    this.hooks.emit({ type: "notice", text: piDialogCancelNotice(id, method) });
   }
   private async askDialog(dialog: PiDialog, withdraw: () => void): Promise<void> {
     try {
@@ -425,8 +422,9 @@ export class PiSession implements ProviderSession {
       }
     }
   }
-  private abortDialogs(): void {
+  private abortDialogs(turn?: Turn): void {
     for (const dialog of [...this.dialogs.values()]) {
+      if (turn !== undefined && dialog.turn !== turn) continue;
       dialog.controller.abort();
       this.respondDialog(dialog, piDialogResponse(dialog.draft, { kind: "cancel" }));
     }
@@ -499,7 +497,7 @@ export class PiSession implements ProviderSession {
     });
   }
   private settled(turn: Turn, rec: Rec): void {
-    this.abortDialogs();
+    this.abortDialogs(turn);
     this.active = undefined;
     const status = rec.aborted === true ? "interrupted" : turn.failure ? "failed" : "completed";
     this.hooks.emit({
@@ -513,9 +511,9 @@ export class PiSession implements ProviderSession {
   /** PROTOCOL: a handled prompt starts no run, so the turn ends at once instead of waiting for agent_settled; concurrent extension events are ignored. */
   private handled(): void {
     const turn = this.active;
-    this.abortDialogs();
-    this.active = undefined;
     if (!turn) return;
+    this.abortDialogs(turn);
+    this.active = undefined;
     this.hooks.emit({ type: "notice", text: "Pi handled the input without starting a run" });
     this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.nativeTurnId, status: "completed" });
   }

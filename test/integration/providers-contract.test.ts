@@ -2023,9 +2023,9 @@ test("pi: confirm question text includes a distinct message", opts, async (t) =>
   await dialogReport(h);
 });
 
-for (const [name, method, title, answer] of [
-  ["dialog-input", "input", "Enter value", "typed value"],
-  ["dialog-editor", "editor", "Edit text", "line 1\nline 2"],
+for (const [name, method, title, text, answer] of [
+  ["dialog-input", "input", "Enter value", "Enter value\n\nPlaceholder: value", "typed value"],
+  ["dialog-editor", "editor", "Edit text", "Edit text\n\nCurrent text (reply replaces it):\nbefore", "line 1\nline 2"],
 ] as const) {
   test(`pi: ${method} dialog returns its edited value`, opts, async (t) => {
     const scenario: Scenario = { name, prompts: ["ask"], decide: answerQuestion(answer) };
@@ -2039,7 +2039,7 @@ for (const [name, method, title, answer] of [
     assert.equal(draft.blocking, true);
     assert.equal(draft.method, method);
     assert.equal(draft.title, title);
-    assert.deepEqual(draft.questions, [{ id: draft.nativeId, text: title, secret: false }]);
+    assert.deepEqual(draft.questions, [{ id: draft.nativeId, text, secret: false }]);
     await dialogReport(h);
   });
 }
@@ -2128,7 +2128,9 @@ test("pi: a dialog without an id cannot create a host question", opts, async (t)
   const { ends } = await run(h, scenario);
   assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
   assert.equal(h.drafts.length, 0);
-  assert.ok(h.events.some((e) => e.type === "notice" && /Cancelled a Pi extension dialog/.test(e.text)));
+  assert.ok(
+    h.events.some((e) => e.type === "notice" && /Ignored a malformed Pi extension dialog without an id/.test(e.text)),
+  );
   await dialogReport(h);
 });
 
@@ -2571,6 +2573,83 @@ test("pi: interrupting a turn withdraws and cancels a pending dialog", opts, asy
   await dialogReport(h);
   assert.ok(h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-interrupt"));
 });
+
+test("pi: watchdog resumes after sequential pre-ack dialogs and times out", opts, async (t) => {
+  const { promise: releaseSecond, resolve: answerSecond } = Promise.withResolvers<void>();
+  const scenario: Scenario = {
+    name: "dialog-pre-ack-watchdog-resume",
+    prompts: ["ask"],
+    decide: async (draft, signal) => {
+      if (draft.nativeId === "ui-pre-1") return answerQuestion("one")(draft, signal);
+      await releaseSecond;
+      return answerQuestion("two")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario, piSlowSession);
+  await h.session.open();
+  const starting = h.start("ask");
+  await until(() => h.drafts.length === 2, "the second pre-ack dialog");
+  await sleep(120);
+  assert.equal(h.session.isUsable?.(), true, "the watchdog stays suspended while dialog #2 is open");
+  answerSecond();
+  await assert.rejects(starting, { class: "transport", message: /Pi prompt timed out/ });
+  await until(() => !h.session.isUsable?.(), "the session to be retired after timeout");
+});
+
+test("pi: late abort response does not cancel the next turn's dialog", opts, async (t) => {
+  const { promise: releaseTurn2, resolve: answerTurn2 } = Promise.withResolvers<void>();
+  const scenario: Scenario = {
+    name: "dialog-late-abort",
+    prompts: ["turn-1", "turn-2"],
+    decide: async (draft, signal) => {
+      await releaseTurn2;
+      return answerQuestion("kept alive")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const turn1 = await startLive(h, { name: "dialog-late-abort", prompts: ["turn-1"] });
+  const interrupting = h.session.interrupt();
+  const end1 = await until(() => h.ended(turn1), "turn 1 interrupted");
+  assert.equal(end1.status, "interrupted", JSON.stringify(end1));
+  const turn2Starting = h.start("turn-2");
+  await until(() => h.drafts.length === 1, "turn 2 pre-ack dialog");
+  await interrupting;
+  assert.equal(
+    h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-turn-2"),
+    false,
+    "late abort from turn 1 must not withdraw turn 2's dialog",
+  );
+  answerTurn2();
+  const turn2 = await turn2Starting;
+  const end2 = await until(() => h.ended(turn2), "turn 2 completed");
+  assert.equal(end2.status, "completed", JSON.stringify(end2));
+  await dialogReport(h);
+});
+
+test(
+  "pi: interrupt cancels blocking dialog before abort and cancels dialogs arriving while interrupting",
+  opts,
+  async (t) => {
+    const scenario: Scenario = {
+      name: "dialog-interrupt-blocks-abort",
+      prompts: ["ask"],
+      decide: hold,
+      settle: false,
+    };
+    const h = harness(t, "pi", scenario);
+    await h.session.open();
+    const turn = await startLive(h, scenario);
+    await until(() => h.drafts.length === 1, "the blocking dialog");
+    await h.session.interrupt();
+    const end = await until(() => h.ended(turn), "turn ended as interrupted");
+    assert.equal(end.status, "interrupted", JSON.stringify(end));
+    assert.equal(h.session.isUsable?.(), true, "session stays usable after interrupt");
+    assert.equal(h.drafts.length, 1, "dialog arriving while interrupting never opens a host question");
+    await dialogReport(h);
+    assert.ok(h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-block-abort"));
+  },
+);
 
 test(
   "pi: spawn pins --mode rpc, a session dir under hostDir, and --no-approve unless hooks are trusted",
