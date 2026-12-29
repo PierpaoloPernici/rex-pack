@@ -1979,6 +1979,112 @@ test("pi: a pre-ack dialog suspends the prompt timeout watchdog", opts, async (t
   await dialogReport(h);
 });
 
+test("pi: an expired timed dialog withdraws without a late reply before the next live one", opts, async (t) => {
+  const scenario: Scenario = {
+    name: "dialog-expired-then-live",
+    prompts: ["ask"],
+    decide: async (draft, signal) => {
+      // Reply to the expired dialog after Pi's 150ms timeout has already settled it locally.
+      if (draft.nativeId === "ui-expired") {
+        await sleep(250);
+        return answerQuestion("late")(draft, signal);
+      }
+      return answerQuestion("live")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const running = run(h, scenario);
+  await until(
+    () => h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-expired"),
+    "the expired dialog to be withdrawn",
+  );
+  const { ends } = await running;
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.deepEqual(
+    h.drafts.map((draft) => draft.nativeId),
+    ["ui-expired", "ui-live"],
+    "the expired question is withdrawn before the live one is answered",
+  );
+  await dialogReport(h);
+  await sleep(120);
+  assert.equal(
+    h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-live"),
+    false,
+    "the live dialog stays open until answered",
+  );
+  assert.equal(
+    h.events.some((e) => e.type === "exited"),
+    false,
+    "the fake received no late reply",
+  );
+  assert.equal(h.session.isUsable?.(), true, "the late reply did not retire the session");
+});
+
+test("pi: a dialog reusing the expired id opens a fresh question", opts, async (t) => {
+  const scenario: Scenario = {
+    name: "dialog-reused-id",
+    prompts: ["ask"],
+    decide: async (draft, signal) => {
+      if (draft.title === "Expired") {
+        await sleep(300);
+        return answerQuestion("late")(draft, signal);
+      }
+      return answerQuestion("live")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const running = run(h, scenario);
+  await until(
+    () => h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-reused"),
+    "the expired dialog to be withdrawn",
+  );
+  const { ends } = await running;
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.deepEqual(
+    h.drafts.map((draft) => [draft.nativeId, draft.title]),
+    [
+      ["ui-reused", "Expired"],
+      ["ui-reused", "Live"],
+    ],
+    "the reused id opens a second question after the first expired",
+  );
+  assert.equal(
+    h.events.filter((e) => e.type === "request.withdrawn" && e.nativeId === "ui-reused").length,
+    1,
+    "only the expired dialog is withdrawn",
+  );
+  assert.equal(
+    h.events.some((e) => e.type === "notice" && /Ignored a duplicate Pi extension dialog/.test(e.text)),
+    false,
+    "the reused id is not treated as a duplicate of the expired dialog",
+  );
+  await dialogReport(h);
+  await sleep(120);
+  assert.equal(
+    h.events.some((e) => e.type === "exited"),
+    false,
+    "the fake received no late reply",
+  );
+  assert.equal(h.session.isUsable?.(), true, "the late reply did not retire the session");
+});
+
+test("pi: an expired pre-ack dialog resumes the prompt watchdog and times out", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-expired-pre-ack", prompts: ["ask"], decide: hold, settle: false };
+  const h = harness(t, "pi", scenario, piSlowSession);
+  await h.session.open();
+  const starting = h.start("ask");
+  await until(() => h.drafts.length === 1, "the expired pre-ack dialog");
+  assert.equal(h.drafts[0]?.nativeTurnId, null);
+  await until(
+    () => h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-pre-expired"),
+    "the expired pre-ack dialog to be withdrawn",
+  );
+  await assert.rejects(starting, { class: "transport", message: /Pi prompt timed out/ });
+  await until(() => !h.session.isUsable?.(), "the session to be retired after timeout");
+});
+
 for (const [name, answer, label] of [
   ["dialog-confirm-yes", " yes ", "true"],
   ["dialog-confirm-no", "NO", "false"],

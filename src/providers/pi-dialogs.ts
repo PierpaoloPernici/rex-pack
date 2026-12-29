@@ -25,7 +25,49 @@ export type PiDialogResolution =
   | { action: "ignore" }
   | { action: "duplicate"; method: string }
   | { action: "cancel"; id: string | undefined; method: string }
-  | { action: "ask"; id: string; draft: RequestDraft };
+  | { action: "ask"; id: string; draft: RequestDraft; timeout?: number };
+
+/** Pi dialog registry: identity-checked reuse, per-dialog expiry timers, and pre-ack bookkeeping. */
+export class PiDialogSet<T extends { id: string }> {
+  private readonly entries = new Map<string, T>();
+  private readonly timers = new WeakMap<T, NodeJS.Timeout>();
+  private readonly preAck = new WeakSet<T>();
+  private preAckCount = 0;
+
+  has(id: string): boolean {
+    return this.entries.has(id);
+  }
+  get(id: string): T | undefined {
+    return this.entries.get(id);
+  }
+  values(): IterableIterator<T> {
+    return this.entries.values();
+  }
+  hasPreAck(): boolean {
+    return this.preAckCount > 0;
+  }
+  add(dialog: T, preAck: boolean, timeout: number | undefined, onExpire: (dialog: T) => void): void {
+    this.entries.set(dialog.id, dialog);
+    if (preAck) {
+      this.preAck.add(dialog);
+      this.preAckCount++;
+    }
+    if (timeout !== undefined)
+      this.timers.set(
+        dialog,
+        setTimeout(() => onExpire(dialog), timeout),
+      );
+  }
+  take(dialog: T): boolean {
+    if (this.entries.get(dialog.id) !== dialog) return false;
+    this.entries.delete(dialog.id);
+    if (this.preAck.delete(dialog)) this.preAckCount--;
+    return true;
+  }
+  clearTimer(dialog: T): void {
+    clearTimeout(this.timers.get(dialog));
+  }
+}
 
 export function resolvePiDialogRequest(
   rec: Record<string, unknown>,
@@ -39,7 +81,16 @@ export function resolvePiDialogRequest(
   if (opts.interrupting || !isPiDialogMethod(method)) return { action: "cancel", id, method };
   const draft = id ? piDialogDraft(rec, nativeTurnId) : undefined;
   if (!id || !draft) return { action: "cancel", id, method };
-  return { action: "ask", id, draft };
+  const timeout = piDialogTimeout(rec);
+  return { action: "ask", id, draft, ...(timeout === undefined ? {} : { timeout }) };
+}
+
+/** PROTOCOL: Pi carries an optional dialog timeout on select/confirm/input; its own timer settles the request locally. */
+function piDialogTimeout(rec: Record<string, unknown>): number | undefined {
+  const timeout = rec.timeout;
+  return typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0 && timeout <= 2_147_483_647
+    ? timeout
+    : undefined;
 }
 
 function dialogText(method: PiDialogMethod, title: string, rec: Record<string, unknown>): string {
