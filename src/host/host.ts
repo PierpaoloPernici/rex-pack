@@ -483,7 +483,6 @@ class Host {
   }
 
   readonly stopSignal = (): void => void this.shutdown();
-
   readonly ctrlC = (): void => {
     this.ui.interrupted();
     const turn = this.active;
@@ -497,8 +496,10 @@ class Host {
     }
     if (!turn) return;
     turn.interrupting = true;
-    if (turn.nativeId === undefined) turn.interruptPending = true;
-    else void this.interrupt().catch(report);
+    if (turn.nativeId === undefined) {
+      turn.interruptPending = true;
+      this.requests.cancel("stop", (e) => e.turn === turn.turn && e.nativeTurnId === null && e.blocking);
+    } else void this.interrupt().catch(report);
   };
 
   readonly shutdown = (origin: "cli" | "pane" = "pane"): Promise<void> => {

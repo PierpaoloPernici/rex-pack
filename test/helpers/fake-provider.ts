@@ -52,6 +52,7 @@ const Step = z.strictObject({
   deltas: z.array(z.string()).default([]),
   messages: z.array(z.string()).default([]),
   tools: z.array(FakeTool).default([]),
+  preAck: z.array(RequestDraft.omit({ nativeTurnId: true })).default([]),
   policyDecisions: z.array(PolicyDecision.omit({ nativeTurnId: true })).default([]),
   ignoreInterrupt: z.boolean().default(false),
   startFailure: Failure.optional(),
@@ -142,6 +143,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
   // How many turns this (resumed) session has started, to index resumeTurns.
   let resumedStarts = 0;
   let closed = false;
+  const preAckWithdrawn = new AbortController();
   let startedTurn = 0;
   const steers: string[] = [];
   let steerArrived: (() => void) | undefined;
@@ -360,6 +362,9 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
         }, step.failAfterMs);
         return { nativeTurnId, effective: { fake: true }, confirmed: confirm === "immediate" };
       }
+      for (const draft of step?.preAck ?? []) {
+        await hooks.request({ ...draft, nativeTurnId: null }, preAckWithdrawn.signal);
+      }
       run(nativeTurnId, step, text);
       return { nativeTurnId, effective: { fake: true }, ...(confirm === "immediate" ? { confirmed: true } : {}) };
     },
@@ -373,6 +378,7 @@ export function fakeProvider(path: string, spec: HostSpec, hooks: SessionHooks):
     },
     async close() {
       closed = true;
+      preAckWithdrawn.abort();
       if (child && script.child !== "ignore-term") {
         child.kill();
         await childExit;

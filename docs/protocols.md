@@ -140,7 +140,9 @@ Pi runs as `pi --mode rpc`: LF-delimited JSON commands on stdin, responses and s
 stdout. rex-pack correlates commands by string id, maps `message_update`/`message_end` to text and
 message events, `tool_execution_*` to tool events, and `agent_settled` to the end of the turn. A
 prompt whose disposition is `handled` ends the turn at once instead of waiting for a run that never
-starts. Blocking extension dialogs are cancelled so an extension cannot deadlock a headless worker.
+starts. Blocking Pi extension dialogs (`select`, `confirm`, `input`, `editor`) become question requests
+answered on the board/terminal; fire-and-forget records are ignored. Malformed dialogs are cancelled
+so an extension cannot deadlock the worker.
 
 Model and thinking validation follow Pi's own semantics: `--model` is a case-insensitive pattern
 (with an optional `:thinking` suffix) that Pi resolves fuzzily, and thinking levels are clamped to

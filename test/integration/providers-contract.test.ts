@@ -72,6 +72,13 @@ const byKind: Decide = async (draft) => ({ kind: draft.kind === "command" ? "app
 /** Keeps a request pending until the provider withdraws it. */
 const hold: Decide = (_draft, signal) =>
   new Promise((resolve) => signal.addEventListener("abort", () => resolve({ kind: "cancel" }), { once: true }));
+const answerQuestion =
+  (value: string): Decide =>
+  async (draft) => {
+    const question = draft.questions?.[0];
+    assert.ok(question, "the draft contains a question");
+    return { kind: "answer", answers: { [question.id]: value } };
+  };
 
 async function until<T>(read: () => T | undefined | null | false, what: string, ms = 8000): Promise<T> {
   const end = Date.now() + ms;
@@ -170,6 +177,8 @@ interface Harness {
   ended(nativeTurnId: string): TurnEnd | undefined;
   spawned(): Promise<Spawned>;
 }
+
+const dialogReport = (h: Harness) => until(() => existsSync(h.dirs.report), "Pi fake to validate its response");
 
 function harness(
   t: TestContext,
@@ -306,7 +315,7 @@ function acpInstall(provider: "agy" | "grok" | "opencode") {
 }
 
 function piInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
-  const args = [process.execPath, FAKE_PI, scenario.name].map(quote).join(" ");
+  const args = [process.execPath, FAKE_PI, scenario.name, d.report].map(quote).join(" ");
   return {
     spec: { command: script(join(d.root, "pi"), [`exec ${args} "$@"`]) },
     verdicts: () => [],
@@ -315,7 +324,7 @@ function piInstall(_t: TestContext, d: Dirs, scenario: Scenario): Installed {
 
 /** Pi session with a short prompt budget, so timeout behaviour is observable in tests. */
 const piSlowSession: ProviderDescriptor["createSession"] = (spec, hooks) =>
-  new PiSession(spec, hooks, { promptMs: 500 });
+  new PiSession(spec, hooks, { promptMs: 60 });
 
 const codexCommand = {
   id: 21,
@@ -1911,12 +1920,251 @@ test("pi: a handled prompt ends the turn at once instead of waiting for agent_se
   );
 });
 
-test("pi: extension dialogs are cancelled so an extension cannot deadlock the worker", opts, async (t) => {
-  const h = harness(t, "pi", { name: "dialog", prompts: ["ask"] });
+test("pi: select dialogs become question requests and return the chosen option", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-select", prompts: ["ask"], decide: answerQuestion("b") };
+  const h = harness(t, "pi", scenario);
+  assert.deepEqual(h.session.capabilities, { approvals: false, questions: true, interrupt: true, modelList: "none" });
   await h.session.open();
-  const { ends } = await run(h, { name: "dialog", prompts: ["ask"] });
+  const { ids, ends } = await run(h, scenario);
   assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  const nativeTurnId = ids[0];
+  assert.ok(nativeTurnId);
+  assert.deepEqual(h.drafts, [
+    {
+      kind: "question",
+      blocking: true,
+      nativeId: "ui-1",
+      method: "select",
+      nativeTurnId,
+      title: "Pick one",
+      questions: [{ id: "ui-1", text: "Pick one", options: ["a", "b"], secret: false }],
+    },
+  ]);
+  await dialogReport(h);
+});
+
+test("pi: a dialog before prompt acknowledgement uses a null native turn and completes", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-pre-ack", prompts: ["ask"], decide: answerQuestion("answered first") };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 1);
+  assert.equal(h.drafts[0]?.nativeTurnId, null);
+  await dialogReport(h);
+});
+
+test("pi: a pre-ack dialog suspends the prompt timeout watchdog", opts, async (t) => {
+  const scenario: Scenario = {
+    name: "dialog-pre-ack",
+    prompts: ["ask"],
+    decide: async (draft, signal) => {
+      await sleep(180);
+      return answerQuestion("answered first")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario, piSlowSession);
+  await h.session.open();
+  const running = run(h, scenario);
+  await until(() => h.drafts.length === 1, "the delayed pre-ack dialog");
+  assert.equal(h.drafts[0]?.nativeTurnId, null);
+  const { ends } = await running;
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(ends[0]?.failure, undefined);
+  assert.equal(h.session.isUsable?.(), true, "the prompt did not retire the session");
+  assert.equal(
+    h.events.some((e) => e.type === "exited"),
+    false,
+  );
+  await dialogReport(h);
+});
+
+for (const [name, answer, label] of [
+  ["dialog-confirm-yes", " yes ", "true"],
+  ["dialog-confirm-no", "NO", "false"],
+] as const) {
+  test(`pi: confirm dialog maps its answer to ${label}`, opts, async (t) => {
+    const scenario: Scenario = { name, prompts: ["ask"], decide: answerQuestion(answer) };
+    const h = harness(t, "pi", scenario);
+    await h.session.open();
+    const { ends } = await run(h, scenario);
+    assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+    assert.equal(h.drafts.length, 1, "the fire-and-forget notification creates no request");
+    const draft = h.drafts[0];
+    assert.ok(draft);
+    assert.equal(draft.kind, "question");
+    assert.equal(draft.blocking, true);
+    assert.equal(draft.method, "confirm");
+    assert.equal(draft.title, "Sure?");
+    assert.deepEqual(draft.questions, [
+      { id: draft.nativeId, text: "Sure?\n\nContinue?", options: ["Yes", "No"], secret: false },
+    ]);
+    await dialogReport(h);
+  });
+}
+
+test("pi: confirm question text includes a distinct message", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-confirm-message", prompts: ["ask"], decide: answerQuestion("yes") };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  const draft = h.drafts[0];
+  assert.ok(draft);
+  assert.equal(draft.title, "Confirm");
+  assert.deepEqual(draft.questions, [
+    {
+      id: "ui-confirm-message",
+      text: "Confirm\n\nApply the consequential change",
+      options: ["Yes", "No"],
+      secret: false,
+    },
+  ]);
+  await dialogReport(h);
+});
+
+for (const [name, method, title, answer] of [
+  ["dialog-input", "input", "Enter value", "typed value"],
+  ["dialog-editor", "editor", "Edit text", "line 1\nline 2"],
+] as const) {
+  test(`pi: ${method} dialog returns its edited value`, opts, async (t) => {
+    const scenario: Scenario = { name, prompts: ["ask"], decide: answerQuestion(answer) };
+    const h = harness(t, "pi", scenario);
+    await h.session.open();
+    const { ends } = await run(h, scenario);
+    assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+    const draft = h.drafts[0];
+    assert.ok(draft);
+    assert.equal(draft.kind, "question");
+    assert.equal(draft.blocking, true);
+    assert.equal(draft.method, method);
+    assert.equal(draft.title, title);
+    assert.deepEqual(draft.questions, [{ id: draft.nativeId, text: title, secret: false }]);
+    await dialogReport(h);
+  });
+}
+
+test("pi: an explicitly empty input answer is returned", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-input-empty", prompts: ["ask"], decide: answerQuestion("") };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 1);
+  assert.deepEqual(h.drafts[0]?.questions, [{ id: "ui-input-empty", text: "Enter value", secret: false }]);
+  await dialogReport(h);
+});
+
+test("pi: a missing dialog title falls back to the method", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-fallback", prompts: ["ask"], decide: answerQuestion("fallback") };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  const draft = h.drafts[0];
+  assert.ok(draft);
+  assert.equal(draft.title, "input");
+  assert.deepEqual(draft.questions, [{ id: "ui-fallback", text: "input", secret: false }]);
+  await dialogReport(h);
+});
+
+for (const [name, decision] of [
+  ["dialog-cancel", { kind: "cancel" }],
+  ["dialog-deny", { kind: "deny" }],
+  ["dialog-approve", { kind: "approve" }],
+] as const) {
+  test(`pi: ${name} maps a non-answer decision to cancellation`, opts, async (t) => {
+    const scenario: Scenario = { name, prompts: ["ask"], decide: async () => decision };
+    const h = harness(t, "pi", scenario);
+    await h.session.open();
+    const { ends } = await run(h, scenario);
+    assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+    assert.equal(h.drafts.length, 1);
+    await dialogReport(h);
+  });
+}
+
+test("pi: a rejected question request cancels the dialog", opts, async (t) => {
+  const scenario: Scenario = {
+    name: "dialog-reject",
+    prompts: ["ask"],
+    decide: async () => {
+      throw new Error("host request failed");
+    },
+  };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  await dialogReport(h);
+});
+
+test("pi: malformed dialog options are cancelled without a host question", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-malformed", prompts: ["ask"] };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 0);
+  assert.ok(h.events.some((e) => e.type === "notice" && /Cancelled a Pi extension dialog \(select\)/.test(e.text)));
+  await dialogReport(h);
+});
+
+test("pi: a malformed confirm message is cancelled without a host question", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-confirm-bad-message", prompts: ["ask"] };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 0);
+  assert.ok(h.events.some((e) => e.type === "notice" && /Cancelled a Pi extension dialog \(confirm\)/.test(e.text)));
+  await dialogReport(h);
+});
+
+test("pi: a dialog without an id cannot create a host question", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-malformed-id", prompts: ["ask"] };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 0);
   assert.ok(h.events.some((e) => e.type === "notice" && /Cancelled a Pi extension dialog/.test(e.text)));
+  await dialogReport(h);
+});
+
+for (const [name, method] of [
+  ["dialog-unknown", "not-a-dialog"],
+  ["dialog-missing-method", "unknown"],
+] as const) {
+  test(`pi: ${name} is cancelled without a host question`, opts, async (t) => {
+    const scenario: Scenario = { name, prompts: ["ask"] };
+    const h = harness(t, "pi", scenario);
+    await h.session.open();
+    const { ends } = await run(h, scenario);
+    assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+    assert.equal(h.drafts.length, 0);
+    assert.ok(h.events.some((e) => e.type === "notice" && e.text.includes(`(${method})`)));
+    await dialogReport(h);
+  });
+}
+
+test("pi: fire-and-forget methods create no request or response", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-fire-and-forget", prompts: ["ask"] };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 0);
+  assert.equal(
+    h.events.some((e) => e.type === "notice" && /Cancelled a Pi extension dialog/.test(e.text)),
+    false,
+  );
+  await dialogReport(h);
+  const exited = await until(
+    () => h.events.find((event): event is Extract<SessionEvent, { type: "exited" }> => event.type === "exited"),
+    "Pi fake to exit cleanly",
+  );
+  assert.equal(exited.code, 0);
 });
 
 test("pi: tool events carry kind, duration and failure status", opts, async (t) => {
@@ -2233,12 +2481,95 @@ test("pi: leader exit with a descendant holding stdout still rejects pending cal
   await until(() => h.events.some((e) => e.type === "exited"), "the exited event");
 });
 
-test("pi: a confirm dialog is cancelled and a notify record gets no response", opts, async (t) => {
-  const h = harness(t, "pi", { name: "dialogs", prompts: ["ask"] });
+test("pi: closing a session withdraws and cancels a pending dialog", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-close", prompts: ["ask"], decide: hold, settle: false };
+  const h = harness(t, "pi", scenario);
   await h.session.open();
-  const { ends } = await run(h, { name: "dialogs", prompts: ["ask"] });
+  await h.start("ask");
+  await until(() => h.drafts.length === 1, "the pending dialog request");
+  await h.session.close();
+  await dialogReport(h);
+  assert.ok(h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-close"));
+});
+
+test("pi: settling a turn withdraws and cancels a pending dialog", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-settle", prompts: ["ask"], decide: hold };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
   assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
-  assert.ok(h.events.some((e) => e.type === "notice" && /confirm/.test(e.text)));
+  await dialogReport(h);
+  assert.ok(h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-settle"));
+});
+
+test("pi: a duplicate dialog id creates one host question and one response", opts, async (t) => {
+  const { promise: duplicateNotice, resolve: releaseDuplicate } = Promise.withResolvers<void>();
+  const scenario: Scenario = {
+    name: "dialog-duplicate",
+    prompts: ["ask"],
+    decide: async (draft, signal) => {
+      await duplicateNotice;
+      return answerQuestion("a")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const running = run(h, scenario);
+  await until(
+    () => h.events.some((e) => e.type === "notice" && /Ignored a duplicate Pi extension dialog/.test(e.text)),
+    "duplicate dialog notice",
+  );
+  releaseDuplicate();
+  const { ends } = await running;
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 1);
+  assert.ok(h.events.some((e) => e.type === "notice" && /Ignored a duplicate Pi extension dialog/.test(e.text)));
+  await dialogReport(h);
+});
+
+test("pi: a malformed duplicate dialog id leaves the live question intact", opts, async (t) => {
+  const { promise: duplicateNotice, resolve: releaseDuplicate } = Promise.withResolvers<void>();
+  const scenario: Scenario = {
+    name: "dialog-duplicate-malformed",
+    prompts: ["ask"],
+    decide: async (draft, signal) => {
+      await duplicateNotice;
+      return answerQuestion("a")(draft, signal);
+    },
+  };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const running = run(h, scenario);
+  await until(
+    () => h.events.some((e) => e.type === "notice" && /Ignored a duplicate Pi extension dialog/.test(e.text)),
+    "duplicate dialog notice",
+  );
+  releaseDuplicate();
+  const { ends } = await running;
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  assert.equal(h.drafts.length, 1);
+  assert.ok(h.events.some((e) => e.type === "notice" && /Ignored a duplicate Pi extension dialog/.test(e.text)));
+  await dialogReport(h);
+});
+
+test("pi: a select answer outside the offered options cancels the dialog", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-select-invalid", prompts: ["ask"], decide: answerQuestion("z") };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  const { ends } = await run(h, scenario);
+  assert.equal(ends[0]?.status, "completed", JSON.stringify(ends[0]));
+  await dialogReport(h);
+});
+
+test("pi: interrupting a turn withdraws and cancels a pending dialog", opts, async (t) => {
+  const scenario: Scenario = { name: "dialog-interrupt", prompts: ["ask"], decide: hold, settle: false };
+  const h = harness(t, "pi", scenario);
+  await h.session.open();
+  await h.start("ask");
+  await until(() => h.drafts.length === 1, "the pending dialog request");
+  await h.session.interrupt();
+  await dialogReport(h);
+  assert.ok(h.events.some((e) => e.type === "request.withdrawn" && e.nativeId === "ui-interrupt"));
 });
 
 test(

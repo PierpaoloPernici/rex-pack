@@ -6,10 +6,18 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import type { HostSpec } from "../protocol/host.ts";
-import { type Failure, type ProviderSession, type SessionHooks, transportFailure } from "../protocol/session.ts";
+import {
+  type Decision,
+  type Failure,
+  type ProviderSession,
+  type RequestDraft,
+  type SessionHooks,
+  transportFailure,
+} from "../protocol/session.ts";
 import { classifyPiError, PiCommandError, ProviderFailure } from "./errors.ts";
 import { JsonlProcess } from "./jsonl-process.ts";
 import { RpcTimeoutError, RpcTransportError } from "./jsonrpc.ts";
+import { isPiDialogMethod, piDialogDraft, piDialogResponse } from "./pi-dialogs.ts";
 import { checked, childEnv } from "./shared.ts";
 import { namedToolMeta, summarizeSafeCommand } from "./tool-summary.ts";
 
@@ -22,10 +30,10 @@ const stateSchema = z.looseObject({
 const MIN_PI_VERSION = [1, 1, 0] as const;
 const MIN_PI_VERSION_LABEL = MIN_PI_VERSION.join(".");
 const promptAckSchema = z.looseObject({ disposition: z.enum(["started", "queued", "handled"]) });
-const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 const VERSION_LINE = /^v?(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const MAX_PROBE_BYTES = 64 * 1024;
 const LABEL = "Pi";
+const PI_FIRE_AND_FORGET_METHODS = new Set(["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"]);
 
 interface PiTimings {
   /** Pre-startup `--version` probe budget. */
@@ -41,7 +49,18 @@ interface PiTimings {
 }
 
 type Rec = { type?: unknown; [key: string]: unknown };
-type Turn = { nativeTurnId: string; failure?: Failure };
+type Turn = { nativeTurnId: string; acked: boolean; failure?: Failure; prompt?: PendingCall };
+type PendingCall = {
+  id: string;
+  command: string;
+  timer?: NodeJS.Timeout;
+  turn: Turn | undefined;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  remainingMs: number;
+  deadline: number;
+};
+type PiDialog = { id: string; draft: RequestDraft; controller: AbortController; responded: boolean; turn: Turn | null };
 
 const modelUnavailable = (message: string): Failure => ({
   class: "model_unavailable",
@@ -52,7 +71,7 @@ const modelUnavailable = (message: string): Failure => ({
 
 /** A detached `pi --mode rpc` child: JSONL commands out, responses and events in. */
 export class PiSession implements ProviderSession {
-  readonly capabilities = { approvals: false, questions: false, interrupt: true, modelList: "none" } as const;
+  readonly capabilities = { approvals: false, questions: true, interrupt: true, modelList: "none" } as const;
   private readonly spec: HostSpec;
   private readonly hooks: SessionHooks;
   private readonly timings: Required<PiTimings>;
@@ -63,10 +82,9 @@ export class PiSession implements ProviderSession {
   private sessionId: string | undefined;
   private active: Turn | undefined;
   private nextId = 0;
-  private readonly pending = new Map<
-    string,
-    { command: string; resolve: (value: unknown) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout }
-  >();
+  private readonly pending = new Map<string, PendingCall>();
+  private readonly dialogs = new Map<string, PiDialog>();
+  private preAckDialogs = 0;
 
   constructor(spec: HostSpec, hooks: SessionHooks, timings: PiTimings = {}) {
     this.spec = spec;
@@ -120,17 +138,20 @@ export class PiSession implements ProviderSession {
         code: null,
         retryable: false,
       });
-    this.active = { nativeTurnId: commandId };
+    const turn: Turn = { nativeTurnId: commandId, acked: false };
+    this.active = turn;
     try {
       const ack = checked(
         promptAckSchema,
-        await this.call("prompt", { message: text }, this.timings.promptMs),
+        await this.call("prompt", { message: text }, this.timings.promptMs, turn),
         "prompt",
         LABEL,
       );
+      turn.acked = true;
       if (ack.disposition === "handled") this.handled();
       return { nativeTurnId: commandId, effective: {}, confirmed: true };
     } catch (error) {
+      this.abortDialogs();
       this.active = undefined;
       const failure = classifyPiError(error);
       // SAFETY: a timed-out or broken prompt leaves the stream out of sync, so retire the session.
@@ -158,11 +179,13 @@ export class PiSession implements ProviderSession {
       this.proc?.closeAfterFault();
       throw new ProviderFailure(classifyPiError(error));
     }
+    this.abortDialogs();
   }
 
   close(): Promise<void> {
     this.closed = true;
     this.abortProbe?.();
+    this.abortDialogs();
     this.failPending(new RpcTransportError(`${LABEL} closed`));
     return this.proc?.close() ?? Promise.resolve();
   }
@@ -278,20 +301,38 @@ export class PiSession implements ProviderSession {
       throw modelUnavailable(`Pi did not select the requested model ${model}`);
   }
 
-  private call(command: string, params: object = {}, timeoutMs = 15_000): Promise<unknown> {
+  private call(command: string, params: object = {}, timeoutMs = 15_000, turn?: Turn): Promise<unknown> {
     const proc = this.proc;
     if (!proc?.usable) return Promise.reject(new RpcTransportError(`${LABEL} is not running`));
     const requestId = `rp-${++this.nextId}`;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(requestId);
-        reject(new RpcTimeoutError(`${LABEL} ${command} timed out`));
-      }, timeoutMs);
-      this.pending.set(requestId, { command, resolve, reject, timer });
+      const call: PendingCall = { id: requestId, command, resolve, reject, turn, remainingMs: timeoutMs, deadline: 0 };
+      this.pending.set(requestId, call);
+      if (turn) turn.prompt = call;
+      this.armTimeout(call);
       proc.send({ id: requestId, type: command, ...params });
     });
   }
-
+  private armTimeout(call: PendingCall): void {
+    call.deadline = Date.now() + call.remainingMs;
+    call.timer = setTimeout(() => {
+      this.pending.delete(call.id);
+      if (call.turn?.prompt === call) delete call.turn.prompt;
+      call.reject(new RpcTimeoutError(`${LABEL} ${call.command} timed out`));
+    }, call.remainingMs);
+  }
+  private suspendPrompt(turn: Turn | null): void {
+    const call = turn?.prompt;
+    if (!call?.timer) return;
+    clearTimeout(call.timer);
+    delete call.timer;
+    call.remainingMs = Math.max(0, call.deadline - Date.now());
+  }
+  private resumePrompt(turn: Turn | null): void {
+    const call = turn?.prompt;
+    if (this.preAckDialogs > 0 || turn?.acked || !call || call.timer || this.pending.get(call.id) !== call) return;
+    this.armTimeout(call);
+  }
   private record(value: unknown): void {
     if (typeof value !== "object" || value === null || Array.isArray(value)) return;
     const rec = value as Rec;
@@ -305,11 +346,14 @@ export class PiSession implements ProviderSession {
     }
     this.event(rec);
   }
-
   private respond(rec: Rec): void {
     const pending = typeof rec.id === "string" ? this.pending.get(rec.id) : undefined;
     if (!pending) return;
+    if (pending.turn && rec.command === pending.command && rec.success === true) {
+      if (promptAckSchema.safeParse(rec.data).success) pending.turn.acked = true;
+    }
     this.pending.delete(rec.id as string);
+    if (pending.turn?.prompt === pending) delete pending.turn.prompt;
     if (pending.timer) clearTimeout(pending.timer);
     if (rec.command !== pending.command) {
       pending.reject(new RpcTransportError(`Unexpected ${LABEL} response command for ${pending.command}`));
@@ -321,16 +365,72 @@ export class PiSession implements ProviderSession {
       pending.resolve(rec.data);
     }
   }
-
   private uiRequest(rec: Rec): void {
-    const method = typeof rec.method === "string" ? rec.method : "";
-    // SAFETY: a headless worker cannot answer dialogs; cancelling keeps extensions from deadlocking it.
-    if (DIALOG_METHODS.has(method) && typeof rec.id === "string") {
-      this.proc?.send({ type: "extension_ui_response", id: rec.id, cancelled: true });
-      this.hooks.emit({ type: "notice", text: `Cancelled a Pi extension dialog (${method})` });
+    const method = typeof rec.method === "string" && rec.method ? rec.method : "unknown";
+    const nativeId = typeof rec.id === "string" && rec.id ? rec.id : undefined;
+    if (nativeId && this.dialogs.has(nativeId)) {
+      // SAFETY: a second response for one id could cancel the live dialog, so only the notice is emitted.
+      this.hooks.emit({ type: "notice", text: `Ignored a duplicate Pi extension dialog (${method})` });
+      return;
+    }
+    if (PI_FIRE_AND_FORGET_METHODS.has(method)) return;
+    if (!isPiDialogMethod(method)) {
+      this.cancelDialog(nativeId, method);
+      return;
+    }
+    const turn = this.active ?? null;
+    const nativeTurnId = turn?.acked ? turn.nativeTurnId : null;
+    const draft = nativeId ? piDialogDraft(rec, nativeTurnId) : undefined;
+    if (!nativeId || !draft) {
+      this.cancelDialog(nativeId, method);
+      return;
+    }
+    const dialog: PiDialog = { id: nativeId, draft, controller: new AbortController(), responded: false, turn };
+    this.dialogs.set(nativeId, dialog);
+    if (turn && draft.nativeTurnId === null) {
+      this.preAckDialogs++;
+      this.suspendPrompt(turn);
+    }
+    const withdraw = () => this.hooks.emit({ type: "request.withdrawn", nativeId });
+    dialog.controller.signal.addEventListener("abort", withdraw, { once: true });
+    void this.askDialog(dialog, withdraw);
+  }
+  private cancelDialog(id: string | undefined, method: string): void {
+    if (id !== undefined && this.proc?.usable) this.proc.send({ type: "extension_ui_response", id, cancelled: true });
+    this.hooks.emit({ type: "notice", text: `Cancelled a Pi extension dialog (${method})` });
+  }
+  private async askDialog(dialog: PiDialog, withdraw: () => void): Promise<void> {
+    try {
+      let decision: Decision | undefined;
+      try {
+        decision = await this.hooks.request(dialog.draft, dialog.controller.signal);
+      } catch {
+        decision = undefined;
+      }
+      this.respondDialog(dialog, piDialogResponse(dialog.draft, decision));
+    } finally {
+      dialog.controller.signal.removeEventListener("abort", withdraw);
+      if (dialog.responded && this.dialogs.get(dialog.id) === dialog) this.dialogs.delete(dialog.id);
     }
   }
-
+  private respondDialog(dialog: PiDialog, response: ReturnType<typeof piDialogResponse>): void {
+    if (dialog.responded) return;
+    dialog.responded = true;
+    if (this.proc?.usable) this.proc.send(response);
+    if (this.dialogs.get(dialog.id) === dialog) {
+      this.dialogs.delete(dialog.id);
+      if (dialog.turn && dialog.draft.nativeTurnId === null) {
+        this.preAckDialogs--;
+        this.resumePrompt(dialog.turn);
+      }
+    }
+  }
+  private abortDialogs(): void {
+    for (const dialog of [...this.dialogs.values()]) {
+      dialog.controller.abort();
+      this.respondDialog(dialog, piDialogResponse(dialog.draft, { kind: "cancel" }));
+    }
+  }
   private event(rec: Rec): void {
     const turn = this.active;
     if (!turn) return;
@@ -357,7 +457,6 @@ export class PiSession implements ProviderSession {
         break;
     }
   }
-
   private textDelta(turn: Turn, rec: Rec): void {
     const update = rec.assistantMessageEvent;
     if (typeof update !== "object" || update === null) return;
@@ -365,7 +464,6 @@ export class PiSession implements ProviderSession {
     if ((update as Rec).type === "text_delta" && typeof delta === "string" && delta)
       this.hooks.emit({ type: "text.delta", nativeTurnId: turn.nativeTurnId, text: delta });
   }
-
   private messageEnd(turn: Turn, rec: Rec): void {
     const message = rec.message;
     if (typeof message !== "object" || message === null) return;
@@ -378,7 +476,6 @@ export class PiSession implements ProviderSession {
     else if (msg.stopReason === "stop" || msg.stopReason === "toolUse" || msg.stopReason === "length")
       delete turn.failure;
   }
-
   private tool(turn: Turn, rec: Rec): void {
     const callId = typeof rec.toolCallId === "string" ? rec.toolCallId : undefined;
     const toolName = typeof rec.toolName === "string" ? rec.toolName : undefined;
@@ -401,8 +498,8 @@ export class PiSession implements ProviderSession {
       ...duration,
     });
   }
-
   private settled(turn: Turn, rec: Rec): void {
+    this.abortDialogs();
     this.active = undefined;
     const status = rec.aborted === true ? "interrupted" : turn.failure ? "failed" : "completed";
     this.hooks.emit({
@@ -416,13 +513,14 @@ export class PiSession implements ProviderSession {
   /** PROTOCOL: a handled prompt starts no run, so the turn ends at once instead of waiting for agent_settled; concurrent extension events are ignored. */
   private handled(): void {
     const turn = this.active;
+    this.abortDialogs();
     this.active = undefined;
     if (!turn) return;
     this.hooks.emit({ type: "notice", text: "Pi handled the input without starting a run" });
     this.hooks.emit({ type: "turn.ended", nativeTurnId: turn.nativeTurnId, status: "completed" });
   }
-
   private failPending(error: Error): void {
+    this.abortDialogs();
     for (const { reject, timer } of this.pending.values()) {
       if (timer) clearTimeout(timer);
       reject(error);

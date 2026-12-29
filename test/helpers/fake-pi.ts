@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { isDeepStrictEqual } from "node:util";
 
 const [scenario = "turn", report] = process.argv.slice(2);
 if (process.argv.includes("--version")) {
@@ -19,6 +20,141 @@ if (process.argv.includes("--version")) {
 }
 const sessionId = "pi-fake-session";
 const model = { id: "fake-model", provider: "fake", name: "Fake Model" };
+
+type DialogResponse = { value?: string; confirmed?: boolean; cancelled?: true };
+type DialogScenario = {
+  request?: Record<string, unknown>;
+  expected: DialogResponse | null;
+  fireAndForget?: boolean;
+  beforePromptAck?: boolean;
+  exitAfterReport?: boolean;
+  settle?: boolean;
+  settleReport?: boolean;
+  notify?: boolean;
+  hold?: boolean;
+  duplicate?: boolean;
+  duplicateMalformed?: boolean;
+};
+const dialogScenarios: Record<string, DialogScenario> = {
+  "dialog-select": {
+    request: { id: "ui-1", method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: { value: "b" },
+  },
+  "dialog-confirm-yes": {
+    request: { id: "ui-confirm-yes", method: "confirm", title: "Sure?", message: "Continue?" },
+    expected: { confirmed: true },
+    notify: true,
+  },
+  "dialog-confirm-no": {
+    request: { id: "ui-confirm-no", method: "confirm", title: "Sure?", message: "Continue?" },
+    expected: { confirmed: false },
+  },
+  "dialog-input": {
+    request: { id: "ui-input", method: "input", title: "Enter value", placeholder: "value" },
+    expected: { value: "typed value" },
+  },
+  "dialog-editor": {
+    request: { id: "ui-editor", method: "editor", title: "Edit text", prefill: "before" },
+    expected: { value: "line 1\nline 2" },
+  },
+  "dialog-input-empty": {
+    request: { id: "ui-input-empty", method: "input", title: "Enter value" },
+    expected: { value: "" },
+  },
+  "dialog-confirm-message": {
+    request: {
+      id: "ui-confirm-message",
+      method: "confirm",
+      title: "Confirm",
+      message: "Apply the consequential change",
+    },
+    expected: { confirmed: true },
+  },
+  "dialog-pre-ack": {
+    request: { id: "ui-pre-ack", method: "input", title: "Before acknowledgement" },
+    expected: { value: "answered first" },
+    beforePromptAck: true,
+  },
+  "dialog-confirm-bad-message": {
+    request: { id: "ui-bad-message", method: "confirm", title: "Confirm", message: { bad: true } },
+    expected: { cancelled: true },
+  },
+  "dialog-unknown": {
+    request: { id: "ui-unknown", method: "not-a-dialog" },
+    expected: { cancelled: true },
+  },
+  "dialog-missing-method": {
+    request: { id: "ui-missing-method", title: "Missing method" },
+    expected: { cancelled: true },
+  },
+  "dialog-fire-and-forget": {
+    expected: null,
+    fireAndForget: true,
+    settle: true,
+    exitAfterReport: true,
+  },
+  "dialog-cancel": {
+    request: { id: "ui-cancel", method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: { cancelled: true },
+  },
+  "dialog-deny": {
+    request: { id: "ui-deny", method: "confirm", title: "Sure?", message: "Continue?" },
+    expected: { cancelled: true },
+  },
+  "dialog-approve": {
+    request: { id: "ui-approve", method: "input", title: "Enter value" },
+    expected: { cancelled: true },
+  },
+  "dialog-reject": {
+    request: { id: "ui-reject", method: "input", title: "Enter value" },
+    expected: { cancelled: true },
+  },
+  "dialog-malformed": {
+    request: { id: "ui-malformed", method: "select", title: "Pick one", options: ["a", 7] },
+    expected: { cancelled: true },
+  },
+  "dialog-malformed-id": {
+    request: { method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: null,
+    settle: true,
+    settleReport: true,
+  },
+  "dialog-fallback": {
+    request: { id: "ui-fallback", method: "input" },
+    expected: { value: "fallback" },
+  },
+  "dialog-close": {
+    request: { id: "ui-close", method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: { cancelled: true },
+    hold: true,
+  },
+  "dialog-settle": {
+    request: { id: "ui-settle", method: "input", title: "Enter value" },
+    expected: { cancelled: true },
+    settle: true,
+  },
+  "dialog-duplicate": {
+    request: { id: "ui-dup", method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: { value: "a" },
+    duplicate: true,
+  },
+  "dialog-duplicate-malformed": {
+    request: { id: "ui-dup-malformed", method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: { value: "a" },
+    duplicateMalformed: true,
+  },
+  "dialog-select-invalid": {
+    request: { id: "ui-invalid", method: "select", title: "Pick one", options: ["a", "b"] },
+    expected: { cancelled: true },
+  },
+  "dialog-interrupt": {
+    request: { id: "ui-interrupt", method: "input", title: "Enter value" },
+    expected: { cancelled: true },
+    hold: true,
+  },
+};
+
+const fireAndForgetMethods = ["notify", "setStatus", "setWidget", "setTitle", "set_editor_text"] as const;
 
 function send(record: object): void {
   process.stdout.write(`${JSON.stringify(record)}\n`);
@@ -76,6 +212,8 @@ if (scenario === "unknown-provider") {
 let blocking = false;
 let sawClearQueue = false;
 let dialogPending: string | undefined;
+let dialogPromptId: string | undefined;
+const dialogScript = dialogScenarios[scenario];
 
 for await (const line of createInterface({ input: process.stdin })) {
   const command = JSON.parse(line) as { id?: string; type?: string; message?: string };
@@ -126,7 +264,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         spawn(process.execPath, ["-e", "setTimeout(() => {}, 2000)"], { stdio: "inherit" });
         process.exit(9);
       }
-      reply(id, "prompt", { disposition: "started" });
+      if (!dialogScript) reply(id, "prompt", { disposition: "started" });
       if (scenario === "exit") {
         send({ type: "agent_start" });
         process.exit(19);
@@ -169,16 +307,33 @@ for await (const line of createInterface({ input: process.stdin })) {
         stream("done with tools");
         break;
       }
-      if (scenario === "dialog" || scenario === "dialogs") {
-        dialogPending = "ui-1";
+      if (dialogScript) {
+        if (dialogScript.beforePromptAck) dialogPromptId = command.id ?? "";
+        else reply(id, "prompt", { disposition: "started" });
         send({ type: "agent_start" });
-        if (scenario === "dialogs") {
-          send({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Sure?" });
-          // Fire-and-forget: the provider must never reply to this one.
-          send({ type: "extension_ui_request", id: "notify-1", method: "notify", message: "fyi" });
-        } else {
-          send({ type: "extension_ui_request", id: "ui-1", method: "select", title: "Pick one", options: ["a", "b"] });
+        if (dialogScript.fireAndForget) {
+          for (const method of fireAndForgetMethods)
+            send({ type: "extension_ui_request", id: `${method}-1`, method, message: "fyi" });
+        } else if (dialogScript.request) {
+          const request = dialogScript.request;
+          dialogPending = typeof request.id === "string" && request.id ? request.id : undefined;
+          send({ type: "extension_ui_request", ...request });
+          if (dialogScript.duplicate) send({ type: "extension_ui_request", ...request });
+          if (dialogScript.duplicateMalformed) send({ type: "extension_ui_request", ...request, options: ["a", 7] });
+          if (dialogScript.notify)
+            send({ type: "extension_ui_request", id: "notify-1", method: "notify", message: "fyi" });
         }
+        if (dialogScript.settle) {
+          if (dialogScript.exitAfterReport) {
+            setTimeout(() => {
+              send({ type: "agent_settled", aborted: false });
+              if (report) writeFileSync(report, "Pi fire-and-forget ok\n");
+              setTimeout(() => process.exit(0), 20);
+            }, 100);
+          } else send({ type: "agent_settled", aborted: false });
+        }
+        if (dialogScript.settleReport && report)
+          setTimeout(() => writeFileSync(report, "Pi malformed dialog settled\n"), 150).unref();
         break;
       }
       if (scenario === "retry-fail") {
@@ -283,21 +438,23 @@ for await (const line of createInterface({ input: process.stdin })) {
         send({ type: "agent_settled", aborted: true });
       }
       break;
-    case "extension_ui_response":
-      // A reply to the fire-and-forget notification is a bug.
-      if (command.id === "notify-1") process.exit(64);
-      if (dialogPending && command.id === dialogPending) {
-        if (command.cancelled !== true) process.exit(64);
-        dialogPending = undefined;
-        if (scenario === "dialogs") {
-          // Give a stray notification reply time to arrive before settling.
-          setTimeout(() => send({ type: "agent_settled", aborted: false }), 100).unref();
-        } else {
-          send({ type: "agent_start" });
-          send({ type: "agent_settled", aborted: false });
-        }
+    case "extension_ui_response": {
+      if (!dialogScript || !dialogPending || !dialogScript.expected) process.exit(64);
+      const expected = { type: "extension_ui_response", id: dialogPending, ...dialogScript.expected };
+      if (!isDeepStrictEqual(command, expected)) process.exit(64);
+      dialogPending = undefined;
+      if (report) writeFileSync(report, "Pi dialog response ok\n");
+      if (dialogScript.beforePromptAck) {
+        if (!dialogPromptId) process.exit(64);
+        reply(dialogPromptId, "prompt", { disposition: "started" });
+        dialogPromptId = undefined;
+        send({ type: "agent_settled", aborted: false });
+      } else if (!dialogScript.hold && !dialogScript.settle) {
+        const delay = dialogScript.notify ? 100 : 0;
+        setTimeout(() => send({ type: "agent_settled", aborted: false }), delay).unref();
       }
       break;
+    }
     default:
       process.exit(65);
   }
