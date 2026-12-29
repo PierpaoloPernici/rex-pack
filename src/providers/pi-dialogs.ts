@@ -34,8 +34,8 @@ export function resolvePiDialogRequest(
 ): PiDialogResolution {
   const method = typeof rec.method === "string" && rec.method ? rec.method : "unknown";
   const id = typeof rec.id === "string" && rec.id ? rec.id : undefined;
-  if (opts.duplicate && id) return { action: "duplicate", method };
   if (fireAndForgetMethods.has(method)) return { action: "ignore" };
+  if (opts.duplicate && id) return { action: "duplicate", method };
   if (opts.interrupting || !isPiDialogMethod(method)) return { action: "cancel", id, method };
   const draft = id ? piDialogDraft(rec, nativeTurnId) : undefined;
   if (!id || !draft) return { action: "cancel", id, method };
